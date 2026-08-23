@@ -14,18 +14,22 @@ import (
 func main() {
 
 	godotenv.Load()
-	dsn := os.Getenv("DATABASE_URL")
 
+	dsn := os.Getenv("DATABASE_URL")
 	database, err := db.Connect(dsn)
 	if err != nil {
 		log.Fatal(err)
 	}
-	
 	database.AutoMigrate(&db.Account{}, &db.Transaction{}, &db.User{})
+
+	client, err := db.ConnectRedis()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	r := gin.New()
 
-	store := handler.NewAccountStore(database)
+	store := handler.NewAccountStore(database, client)
 	handler := handler.NewAccountHandler(store)
 
 	api := r.Group("/api")

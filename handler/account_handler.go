@@ -1,25 +1,30 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"time"
+	"log"
 
 	"banking/account"
 	"banking/db"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
 type AccountStore struct {
 	db *gorm.DB
+	redis *redis.Client
 }
 
-func NewAccountStore(db *gorm.DB) *AccountStore {
+func NewAccountStore(db *gorm.DB, redis *redis.Client) *AccountStore {
 	return &AccountStore{
 		db: db,
+		redis: redis,
 	}
 }
 
@@ -71,6 +76,13 @@ type TransferResponse struct {
 	SenderBalance float64 `json:"sender_balance"`
 }
 
+type CachedAccount struct {
+	ID      string  `json:"id"`
+    Owner   string  `json:"owner"`
+    Balance float64 `json:"balance"`
+    UserID  uint    `json:"user_id"`
+}
+
 func (h *AccountHandler) CreateAccount(c *gin.Context) {
 	var req CreateAccountRequest
 	if err := c.ShouldBindJSON(&req); err != nil{
@@ -105,36 +117,71 @@ func (h *AccountHandler) CreateAccount(c *gin.Context) {
 }
 
 func (h *AccountHandler) GetAccount(c *gin.Context){
+	
 	id := c.Param("id")
-
 	var dbAccount db.Account
 	userID := c.MustGet("userID").(uint)
-
-	result := h.store.db.First(&dbAccount, "id = ?", id)
-	if result.Error != nil {
-		if errors.Is(result.Error, gorm.ErrRecordNotFound){
-			c.JSON(http.StatusNotFound, ErrorResponse{
-				Error: fmt.Sprintf("No account exists with ID: %s", id),
-			})
-			return
-		} else {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Error: fmt.Sprintf("%v",result.Error),
+	val, err := h.store.redis.Get(c.Request.Context(), "account:"+id).Result()
+	if err != nil && err != redis.Nil {
+		log.Println("Redis error:", err)
+	}
+	if err == redis.Nil {
+		result := h.store.db.First(&dbAccount, "id = ?", id)
+		if result.Error != nil {
+			if errors.Is(result.Error, gorm.ErrRecordNotFound){
+				c.JSON(http.StatusNotFound, ErrorResponse{
+					Error: fmt.Sprintf("No account exists with ID: %s", id),
+				})
+				return
+			} else {
+				c.JSON(http.StatusInternalServerError, ErrorResponse{
+					Error: fmt.Sprintf("%v",result.Error),
+				})
+				return
+			}
+		}
+		if dbAccount.UserID != userID {
+			c.JSON(http.StatusForbidden, ErrorResponse{
+				Error: "You don't have access to this account",
 			})
 			return
 		}
-	}
-	if dbAccount.UserID != userID {
-		c.JSON(http.StatusForbidden, ErrorResponse{
-			Error: "You don't have access to this account",
+		jsonData, err := json.Marshal(CachedAccount{
+			ID: dbAccount.ID,
+			Owner: dbAccount.Owner,
+			Balance: dbAccount.Balance,
+			UserID: dbAccount.UserID,
 		})
-		return
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, ErrorResponse{
+					Error: fmt.Sprintf("%v",result.Error),
+				})
+			return
+		}
+		h.store.redis.Set(c.Request.Context(), "account:"+id, jsonData, 5*time.Minute)
+
+		c.JSON(http.StatusOK, AccountResponse{
+			ID: dbAccount.ID,
+			Owner: dbAccount.Owner,
+			Balance: dbAccount.Balance,
+		})
+	} else {
+		var cached CachedAccount
+		if err := json.Unmarshal([]byte(val), &cached); err != nil {
+			log.Println("Unmarshal error:", err)
+		}
+		if cached.UserID != userID {
+			c.JSON(http.StatusForbidden, ErrorResponse{
+				Error: "You don't have access to this account",
+			})
+			return
+    	}
+		c.JSON(http.StatusOK, AccountResponse{
+			ID:      cached.ID,
+    		Owner:   cached.Owner,
+    		Balance: cached.Balance,
+		})
 	}
-	c.JSON(http.StatusOK, AccountResponse{
-		ID: dbAccount.ID,
-		Owner: dbAccount.Owner,
-		Balance: dbAccount.Balance,
-	})
 }
 
 func depositTx(tx *gorm.DB, account *db.Account, amount float64) error {
@@ -216,17 +263,21 @@ func (h *AccountHandler) Deposit(c *gin.Context){
 	dbAccount, err := h.store.Deposit(id, req.Amount)
 
 	if err != nil {
-    switch {
-    case errors.Is(err, account.ErrAccountNotFound):
-        c.JSON(http.StatusNotFound, ErrorResponse{Error: err.Error()})
-    case errors.Is(err, account.ErrAccountClosed):
-        c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
-    case errors.Is(err, account.ErrInsufficientFunds):
-        c.JSON(http.StatusUnprocessableEntity, ErrorResponse{Error: err.Error()})
-    default:
-        c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
-    }
+		switch {
+		case errors.Is(err, account.ErrAccountNotFound):
+			c.JSON(http.StatusNotFound, ErrorResponse{Error: err.Error()})
+		case errors.Is(err, account.ErrAccountClosed):
+			c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		case errors.Is(err, account.ErrInsufficientFunds):
+			c.JSON(http.StatusUnprocessableEntity, ErrorResponse{Error: err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		}
     	return
+	}
+
+	if _, err := h.store.redis.Del(c.Request.Context(), "account:"+id).Result(); err != nil {
+		log.Println("Redis error:", err)
 	}
 
 	c.JSON(http.StatusOK, AccountResponse{
@@ -316,17 +367,21 @@ func (h *AccountHandler) Withdraw(c *gin.Context){
 	dbAccount, err := h.store.Withdraw(id, req.Amount)
 
 	if err != nil {
-    switch {
-    case errors.Is(err, account.ErrAccountNotFound):
-        c.JSON(http.StatusNotFound, ErrorResponse{Error: err.Error()})
-    case errors.Is(err, account.ErrAccountClosed):
-        c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
-    case errors.Is(err, account.ErrInsufficientFunds):
-        c.JSON(http.StatusUnprocessableEntity, ErrorResponse{Error: err.Error()})
-    default:
-        c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
-    }
-    	return
+		switch {
+		case errors.Is(err, account.ErrAccountNotFound):
+			c.JSON(http.StatusNotFound, ErrorResponse{Error: err.Error()})
+		case errors.Is(err, account.ErrAccountClosed):
+			c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		case errors.Is(err, account.ErrInsufficientFunds):
+			c.JSON(http.StatusUnprocessableEntity, ErrorResponse{Error: err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		}
+			return
+	}
+
+	if _, err := h.store.redis.Del(c.Request.Context(), "account:"+id).Result(); err != nil {
+		log.Println("Redis error:", err)
 	}
 
 	c.JSON(http.StatusOK, AccountResponse{
@@ -427,6 +482,13 @@ func (h *AccountHandler) Transfer(c *gin.Context){
         }
         return
     }
+
+	if _, err := h.store.redis.Del(c.Request.Context(), "account:"+req.SenderAccID).Result(); err != nil {
+		log.Println("Redis error:", err)
+	}
+	if _, err := h.store.redis.Del(c.Request.Context(), "account:"+req.ReceiverAccID).Result(); err != nil {
+		log.Println("Redis error:", err)
+	}
 	
 	c.JSON(http.StatusOK, TransferResponse{
 		Status: "Transfer successful",
@@ -478,22 +540,20 @@ func (h *AccountHandler) ListAllAccounts(c *gin.Context){
 	var accs []db.Account
 	userID := c.MustGet("userID").(uint)
 	result := h.store.db.Where("user_id = ?", userID).Order("id desc").Find(&accs)
+	if result.Error != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error: "Failed to retrieve list of accounts",
+		})
+		return
+	}
 
 	var response []AccountResponse
-
 	for _, acc := range accs{
 		response = append(response, AccountResponse{
 			ID: acc.ID,
 			Owner: acc.Owner,
 			Balance: acc.Balance,
 		})
-	}
-
-	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error: "Failed to retrieve list of accounts",
-		})
-		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"Accounts": response,
