@@ -2,13 +2,15 @@ package handler
 
 import (
 	"banking/db"
+	"banking/utils"
+	"errors"
 	"net/http"
 	"time"
-	"banking/utils"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 type UserInput struct {
@@ -37,6 +39,12 @@ func (h *AccountHandler) Register(c *gin.Context){
 	}
 	result := h.store.db.Create(&dbUser)
 	if result.Error != nil{
+		if errors.Is(result.Error, gorm.ErrDuplicatedKey) {
+			c.JSON(http.StatusConflict, ErrorResponse{
+				Error: "User already exists, please use login",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error: result.Error.Error(),
 		})
